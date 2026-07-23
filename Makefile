@@ -47,4 +47,4 @@ clean: ## Clean build artifacts
 dev: ## Run with live reload using Air
 	air
 
-.DEFAULT_GOAL := help
+DEFAULT_GOAL := help

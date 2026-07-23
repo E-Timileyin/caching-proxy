@@ -28,16 +28,11 @@ Thumbs.db
 *.coverprofile
 *.cov
 
-# Air live reload
-.air.toml
-
-# Go module files backup
-go.sum
-
 # Ignore build output
 build/
-proxy
-caching-proxy
+bin/
+/proxy
+/caching-proxy
 
 # Ignore environment files
 .env
