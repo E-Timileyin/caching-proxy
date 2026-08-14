@@ -31,16 +31,3 @@ func TestLoadUsesEnvValues(t *testing.T) {
 		t.Fatalf("RedisAddr = %q, want %q", cfg.RedisAddr, "127.0.0.1:6380")
 	}
 }
-
-func TestNewRedisClientUsesConfigAddress(t *testing.T) {
-	cfg := Config{
-		Port:      "8080",
-		RedisAddr: "cache:6379",
-	}
-
-	client := NewRedisClient(cfg)
-
-	if client.Options().Addr != "cache:6379" {
-		t.Fatalf("Addr = %q, want %q", client.Options().Addr, "cache:6379")
-	}
-}

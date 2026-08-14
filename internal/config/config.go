@@ -4,8 +4,6 @@ import (
 	"os"
 	"strconv"
 	"time"
-
-	"github.com/redis/go-redis/v9"
 )
 
 type Config struct {
@@ -52,7 +50,8 @@ func Load() Config {
 	redisPassword := os.Getenv("REDIS_PASSWORD")
 
 	maxBodyStr := os.Getenv("MAX_BODY_SIZE")
-	maxBodySize := int64(10 * 1024 * 1024) // 10MB default
+	// @info - Default is 10MB, stored in bytes
+	maxBodySize := int64(10 * 1024 * 1024)
 	if maxBodyStr != "" {
 		if val, err := strconv.ParseInt(maxBodyStr, 10, 64); err == nil {
 			maxBodySize = val * 1024 * 1024
@@ -83,12 +82,4 @@ func Load() Config {
 		UpstreamTimeout: timeout,
 		LogLevel:        logLevel,
 	}
-}
-
-func NewRedisClient(cfg Config) *redis.Client {
-	return redis.NewClient(&redis.Options{
-		Addr:     cfg.RedisAddr,
-		DB:       cfg.RedisDB,
-		Password: cfg.RedisPassword,
-	})
 }

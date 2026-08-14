@@ -17,6 +17,8 @@ import (
 )
 
 func main() {
+	observability.PrintBanner("dev")
+
 	cfg, err := config.ParseFlags()
 	if err != nil {
 		log.Fatal(err)
@@ -24,12 +26,10 @@ func main() {
 
 	logger := observability.NewLogger(cfg.LogLevel)
 
-	// Initialize Redis client
-	redisClient := config.NewRedisClient(*cfg)
-	cacheStore := redisstore.New(redisClient)
+	// @info - Initialize the Redis-backed cache store
+	cacheStore := redisstore.NewClient(cfg.RedisAddr, cfg.RedisDB, cfg.RedisPassword)
 	defer cacheStore.Close()
 
-	// Check Redis connection
 	if err := cacheStore.Ping(context.Background()); err != nil {
 		log.Fatal("could not connect to redis: ", err)
 	}
@@ -70,7 +70,6 @@ func main() {
 		Logger:          logger,
 	})
 
-	// Log server and Redis connection info
 	logger.Info("proxy configured", "config", cfg.String())
 
 	serverErrCh := make(chan error, 1)

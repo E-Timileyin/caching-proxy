@@ -23,6 +23,15 @@ func New(client *redis.Client) *Store {
 	}
 }
 
+// NewClient creates a Redis store from connection settings
+func NewClient(addr string, db int, password string) *Store {
+	return New(redis.NewClient(&redis.Options{
+		Addr:     addr,
+		DB:       db,
+		Password: password,
+	}))
+}
+
 // Get retrieves a cached response by key
 func (s *Store) Get(ctx context.Context, key string) (*model.CachedResponse, error) {
 	data, err := s.client.Get(ctx, key).Bytes()
