@@ -14,7 +14,6 @@ import (
 )
 
 func TestProxyIntegration_CacheHitMiss(t *testing.T) {
-	// Create test upstream server
 	upstreamServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
 		w.WriteHeader(http.StatusOK)
@@ -22,7 +21,6 @@ func TestProxyIntegration_CacheHitMiss(t *testing.T) {
 	}))
 	defer upstreamServer.Close()
 
-	// Setup proxy components
 	store := memory.New()
 	upstreamClient, err := upstream.NewHTTPClient(upstreamServer.URL, 5*time.Second)
 	if err != nil {
@@ -34,7 +32,6 @@ func TestProxyIntegration_CacheHitMiss(t *testing.T) {
 
 	proxyService := proxy.NewService(store, upstreamClient, policy, keyGen, time.Minute, logger)
 
-	// First request - should be MISS
 	req1 := httptest.NewRequest("GET", "http://proxy.local/test", nil)
 	w1 := httptest.NewRecorder()
 	proxyService.ServeHTTP(w1, req1)
@@ -47,7 +44,6 @@ func TestProxyIntegration_CacheHitMiss(t *testing.T) {
 		t.Errorf("First request X-Cache = %s, want MISS", w1.Header().Get("X-Cache"))
 	}
 
-	// Second request - should be HIT
 	req2 := httptest.NewRequest("GET", "http://proxy.local/test", nil)
 	w2 := httptest.NewRecorder()
 	proxyService.ServeHTTP(w2, req2)
@@ -78,7 +74,6 @@ func TestProxyIntegration_NonCacheableMethod(t *testing.T) {
 
 	proxyService := proxy.NewService(store, upstreamClient, policy, keyGen, time.Minute, logger)
 
-	// POST request should bypass cache
 	req := httptest.NewRequest("POST", "http://proxy.local/test", nil)
 	w := httptest.NewRecorder()
 	proxyService.ServeHTTP(w, req)
@@ -104,10 +99,9 @@ func TestProxyIntegration_TTLExpiration(t *testing.T) {
 	keyGen := cache.NewSimpleKeyGenerator(true)
 	logger := observability.NewLogger("info")
 
-	// Very short TTL
+	// @info - Short TTL so expiry is observable inside the test
 	proxyService := proxy.NewService(store, upstreamClient, policy, keyGen, 50*time.Millisecond, logger)
 
-	// First request
 	req1 := httptest.NewRequest("GET", "http://proxy.local/test", nil)
 	w1 := httptest.NewRecorder()
 	proxyService.ServeHTTP(w1, req1)
@@ -116,10 +110,8 @@ func TestProxyIntegration_TTLExpiration(t *testing.T) {
 		t.Errorf("First request should be MISS, got %s", w1.Header().Get("X-Cache"))
 	}
 
-	// Wait for expiration
 	time.Sleep(100 * time.Millisecond)
 
-	// Second request after expiration
 	req2 := httptest.NewRequest("GET", "http://proxy.local/test", nil)
 	w2 := httptest.NewRecorder()
 	proxyService.ServeHTTP(w2, req2)

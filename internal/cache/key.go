@@ -29,14 +29,13 @@ func NewSimpleKeyGenerator(includeQuery bool) *SimpleKeyGenerator {
 func (g *SimpleKeyGenerator) Generate(method, urlStr string, headers map[string][]string) string {
 	parsedURL, err := url.Parse(urlStr)
 	if err != nil {
-		// Fallback to simple hash if URL parsing fails
+		// @info - Fallback when the URL cannot be parsed
 		return hashString(method + ":" + urlStr)
 	}
 
-	// Normalize the URL
+	// @info - Sorted so parameter order cannot fragment the cache
 	normalized := normalizeURL(parsedURL, g.includeQuery)
 
-	// Create key: method:normalized_url
 	key := method + ":" + normalized
 
 	return hashString(key)
@@ -46,21 +45,18 @@ func (g *SimpleKeyGenerator) Generate(method, urlStr string, headers map[string]
 func normalizeURL(u *url.URL, includeQuery bool) string {
 	var sb strings.Builder
 
-	// Scheme (lowercase)
 	sb.WriteString(strings.ToLower(u.Scheme))
 	sb.WriteString("://")
 
-	// Host (lowercase)
 	sb.WriteString(strings.ToLower(u.Host))
 
-	// Path
 	path := u.Path
 	if path == "" {
 		path = "/"
 	}
 	sb.WriteString(path)
 
-	// Query string (sorted for consistency)
+	// @info - Sorted so parameter order cannot fragment the cache
 	if includeQuery && u.RawQuery != "" {
 		sb.WriteString("?")
 		sb.WriteString(sortQueryString(u.RawQuery))
@@ -76,14 +72,12 @@ func sortQueryString(query string) string {
 		return query
 	}
 
-	// Sort keys
 	keys := make([]string, 0, len(values))
 	for k := range values {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 
-	// Build sorted query string
 	var parts []string
 	for _, k := range keys {
 		for _, v := range values[k] {

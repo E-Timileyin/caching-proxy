@@ -19,7 +19,6 @@ func TestHTTPClient_Forward(t *testing.T) {
 	var gotConnection string
 	var gotCustomHeader string
 
-	// Create a test upstream server
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 

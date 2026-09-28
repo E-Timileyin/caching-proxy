@@ -66,7 +66,6 @@ func TestNormalizeURL(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// TODO: Complete test implementation
 			t.Skip("Normalize URL test not fully implemented")
 		})
 	}

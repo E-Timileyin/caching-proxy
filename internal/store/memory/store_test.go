@@ -21,13 +21,11 @@ func TestMemoryStore_GetSetDelete(t *testing.T) {
 		CachedAt:   time.Now(),
 	}
 
-	// Test Set
 	err := s.Set(ctx, key, response, time.Minute)
 	if err != nil {
 		t.Fatalf("Set failed: %v", err)
 	}
 
-	// Test Get
 	retrieved, err := s.Get(ctx, key)
 	if err != nil {
 		t.Fatalf("Get failed: %v", err)
@@ -37,13 +35,11 @@ func TestMemoryStore_GetSetDelete(t *testing.T) {
 		t.Errorf("StatusCode = %d, want %d", retrieved.StatusCode, response.StatusCode)
 	}
 
-	// Test Delete
 	err = s.Delete(ctx, key)
 	if err != nil {
 		t.Fatalf("Delete failed: %v", err)
 	}
 
-	// Verify deletion
 	_, err = s.Get(ctx, key)
 	if err != store.ErrNotFound {
 		t.Errorf("Expected ErrNotFound after delete, got %v", err)
@@ -60,16 +56,15 @@ func TestMemoryStore_TTLExpiration(t *testing.T) {
 		Body:       []byte("test"),
 	}
 
-	// Set with very short TTL
+	// @info - Short TTL so expiry is observable inside the test
 	err := s.Set(ctx, key, response, 10*time.Millisecond)
 	if err != nil {
 		t.Fatalf("Set failed: %v", err)
 	}
 
-	// Wait for expiration
 	time.Sleep(20 * time.Millisecond)
 
-	// Should not find expired entry
+	// @info - Expired entries read as missing, not as stale data
 	_, err = s.Get(ctx, key)
 	if err != store.ErrNotFound {
 		t.Errorf("Expected ErrNotFound for expired entry, got %v", err)

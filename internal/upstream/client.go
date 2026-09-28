@@ -50,10 +50,9 @@ func NewHTTPClient(upstreamURL string, timeout time.Duration) (*HTTPClient, erro
 
 // Forward sends a request to the upstream server
 func (c *HTTPClient) Forward(ctx context.Context, req *http.Request) (*http.Response, error) {
-	// Clone the request
 	upstreamReq := req.Clone(ctx)
 
-	// Update the URL to point to upstream while preserving request path and query.
+	// @info - The upstream path is a base prefix; the request path is appended to it
 	upstreamURL := *c.upstreamURL
 	upstreamURL.Path = joinURLPath(c.upstreamURL.Path, req.URL.Path)
 	upstreamURL.RawQuery = req.URL.RawQuery
@@ -63,10 +62,8 @@ func (c *HTTPClient) Forward(ctx context.Context, req *http.Request) (*http.Resp
 	upstreamReq.Host = c.upstreamURL.Host
 	upstreamReq.RequestURI = ""
 
-	// Clean hop-by-hop headers
 	CleanRequestHeaders(upstreamReq.Header)
 
-	// Forward the request
 	return c.client.Do(upstreamReq)
 }
 
