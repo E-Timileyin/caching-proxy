@@ -9,6 +9,11 @@ import (
 
 // ParseFlags parses command-line flags and merges with config
 func ParseFlags() (*Config, error) {
+	// @info - Loaded before flags so flags stay the highest-precedence source
+	if err := LoadEnvFile(".env"); err != nil {
+		return nil, err
+	}
+
 	var (
 		port            = flag.String("port", "", "HTTP server port")
 		upstreamURL     = flag.String("upstream", "", "Upstream server URL")
@@ -23,10 +28,8 @@ func ParseFlags() (*Config, error) {
 
 	flag.Parse()
 
-	// Start with environment-based config
 	cfg := Load()
 
-	// Override with flags if provided
 	if *port != "" {
 		cfg.Port = *port
 	}
@@ -46,7 +49,7 @@ func ParseFlags() (*Config, error) {
 		cfg.RedisPassword = *redisPassword
 	}
 	if *maxBodySize > 0 {
-		cfg.MaxBodySize = int64(*maxBodySize) * 1024 * 1024 // Convert MB to bytes
+		cfg.MaxBodySize = int64(*maxBodySize) * 1024 * 1024
 	}
 	if *upstreamTimeout > 0 {
 		cfg.UpstreamTimeout = time.Duration(*upstreamTimeout) * time.Second
@@ -55,7 +58,6 @@ func ParseFlags() (*Config, error) {
 		cfg.LogLevel = *logLevel
 	}
 
-	// Validate
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
@@ -73,11 +75,11 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("upstream URL is required")
 	}
 
-	// Validate upstream URL format
 	parsedURL, err := url.Parse(c.UpstreamURL)
 	if err != nil {
 		return fmt.Errorf("invalid upstream URL: %w", err)
 	}
+
 	if parsedURL.Scheme == "" || parsedURL.Host == "" {
 		return fmt.Errorf("upstream URL must include scheme and host")
 	}
