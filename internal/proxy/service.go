@@ -46,7 +46,6 @@ func NewService(
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
-	// Check if request should use cache
 	if !s.policy.ShouldCache(r) {
 		s.logger.Debug("bypassing cache",
 			"method", r.Method,
@@ -56,10 +55,8 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Generate cache key
 	cacheKey := s.keyGen.Generate(r.Method, r.URL.String(), r.Header)
 
-	// Try to get from cache
 	cached, err := s.store.Get(ctx, cacheKey)
 	if err == nil {
 		s.logger.Info("cache hit",
@@ -71,7 +68,6 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Cache miss - forward to upstream
 	if err != store.ErrNotFound {
 		s.logger.Error("cache read error",
 			"error", err,
@@ -98,12 +94,8 @@ func (s *Service) forwardRequest(ctx context.Context, w http.ResponseWriter, r *
 	}
 	defer resp.Body.Close()
 
-	// Copy response
 	upstream.CleanResponseHeaders(resp.Header)
-	w.Header().Set("X-Cache", string(status))
-	copyHeaders(w.Header(), resp.Header)
-	w.WriteHeader(resp.StatusCode)
-	io.Copy(w, resp.Body)
+	s.streamResponse(w, resp, status)
 }
 
 // forwardAndCache forwards request and caches the response if appropriate
@@ -116,53 +108,83 @@ func (s *Service) forwardAndCache(ctx context.Context, w http.ResponseWriter, r 
 	}
 	defer resp.Body.Close()
 
-	// Read body
-	body, err := io.ReadAll(resp.Body)
+	upstream.CleanResponseHeaders(resp.Header)
+
+	// @info - ShouldStore reads only status and headers, so decide before buffering
+	if !s.policy.ShouldStore(r, resp) {
+		s.streamResponse(w, resp, status)
+		return
+	}
+
+	// @info - Cap the read so an oversized body is never fully buffered
+	limit := s.policy.MaxBodySize()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		s.logger.Error("failed to read response body", "error", err)
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
 
-	resp.ContentLength = int64(len(body))
-	upstream.CleanResponseHeaders(resp.Header)
-
-	// Check if response should be cached
-	if s.policy.ShouldStore(r, resp) {
-		cached := &model.CachedResponse{
-			StatusCode: resp.StatusCode,
-			Headers:    resp.Header,
-			Body:       body,
-			CachedAt:   time.Now(),
+	// @info - Content-Length was absent, so the cap only surfaced mid-read
+	if int64(len(body)) > limit {
+		s.logger.Debug("response exceeds max body size, not cached",
+			"key", cacheKey,
+			"max_bytes", limit,
+		)
+		writeResponse(w, resp.StatusCode, resp.Header, -1, status)
+		if _, err := w.Write(body); err != nil {
+			s.logger.Error("failed to write response body", "error", err)
+			return
 		}
-
-		if err := s.store.Set(ctx, cacheKey, cached, s.ttl); err != nil {
-			s.logger.Error("failed to cache response", "error", err, "key", cacheKey)
-		} else {
-			s.logger.Debug("response cached", "key", cacheKey, "ttl", s.ttl)
+		if _, err := io.Copy(w, resp.Body); err != nil {
+			s.logger.Error("failed to stream response body", "error", err)
 		}
+		return
 	}
 
-	// Send response to client
-	w.Header().Set("X-Cache", string(status))
-	copyHeaders(w.Header(), resp.Header)
-	w.WriteHeader(resp.StatusCode)
-	w.Write(body)
+	cached := &model.CachedResponse{
+		StatusCode: resp.StatusCode,
+		Headers:    resp.Header,
+		Body:       body,
+		CachedAt:   time.Now(),
+	}
+
+	if err := s.store.Set(ctx, cacheKey, cached, s.ttl); err != nil {
+		s.logger.Error("failed to cache response", "error", err, "key", cacheKey)
+	} else {
+		s.logger.Debug("response cached", "key", cacheKey, "ttl", s.ttl)
+	}
+
+	writeResponse(w, resp.StatusCode, resp.Header, int64(len(body)), status)
+	if _, err := w.Write(body); err != nil {
+		s.logger.Error("failed to write response body", "error", err)
+	}
+}
+
+// streamResponse writes the upstream response without buffering its body
+func (s *Service) streamResponse(w http.ResponseWriter, resp *http.Response, status model.CacheStatus) {
+	writeResponse(w, resp.StatusCode, resp.Header, resp.ContentLength, status)
+
+	if _, err := io.Copy(w, resp.Body); err != nil {
+		s.logger.Error("failed to stream response body", "error", err)
+	}
 }
 
 // serveCachedResponse writes a cached response to the client
 func (s *Service) serveCachedResponse(w http.ResponseWriter, cached *model.CachedResponse, status model.CacheStatus) {
-	w.Header().Set("X-Cache", string(status))
-	copyHeaders(w.Header(), cached.Headers)
-	w.WriteHeader(cached.StatusCode)
-	w.Write(cached.Body)
+	writeResponse(w, cached.StatusCode, cached.Headers, int64(len(cached.Body)), status)
+
+	if _, err := w.Write(cached.Body); err != nil {
+		s.logger.Error("failed to write cached body", "error", err)
+	}
 }
 
-// copyHeaders copies headers from src to dst
-func copyHeaders(dst, src http.Header) {
-	for k, values := range src {
-		for _, v := range values {
-			dst.Add(k, v)
-		}
+// writeResponse copies headers and stamps X-Cache last so upstream cannot shadow it
+func writeResponse(w http.ResponseWriter, statusCode int, header http.Header, bodyLen int64, cacheStatus model.CacheStatus) {
+	upstream.CopyHeaders(w.Header(), header)
+	if bodyLen < 0 {
+		w.Header().Del("Content-Length")
 	}
+	w.Header().Set("X-Cache", string(cacheStatus))
+	w.WriteHeader(statusCode)
 }
