@@ -1,927 +1,234 @@
-# Caching Proxy - Architecture & Development Plan
+# Architecture
 
-> 📚 **Documentation Navigation**
-> - 🏠 [README.md](README.md) - Main documentation hub
-> - ⚡ [QUICKSTART.md](QUICKSTART.md) - 5-minute setup guide
-> - 📊 [PROJECT_STATUS.md](PROJECT_STATUS.md) - Implementation progress
-> - 📦 [SCAFFOLD_SUMMARY.md](SCAFFOLD_SUMMARY.md) - Project scaffold overview
+A single-upstream HTTP caching reverse proxy: one Go process, Redis for storage, no
+web framework. This document describes **what the system is now**, not what it was
+planned to become. The original 12-phase development plan that preceded it is in git
+history (`7543f1b`); work still outstanding lives in [docs/ROADMAP.md](docs/ROADMAP.md).
 
-This document contains the complete architecture design and 12-phase development plan for the caching proxy project.
-
-## Table of Contents
-1. [Architecture Overview](#architecture-overview)
-2. [Design Principles](#design-principles)
-3. [Folder Structure](#folder-structure)
-4. [Component Architecture](#component-architecture)
-5. [Development Plan](#development-plan)
-6. [Testing Strategy](#testing-strategy)
-7. [Performance Considerations](#performance-considerations)
+- [README.md](README.md) — quick start, configuration reference
+- [docs/ROADMAP.md](docs/ROADMAP.md) — implemented vs. not yet started
+- [docs/api.md](docs/api.md) — endpoint and header contract
+- [docs/deployment.md](docs/deployment.md) — VPS runbook
+- [docs/performance.md](docs/performance.md) — measurement and tuning
+- Decisions: `~/.pi/agent/decisions/` (`0002-outbound-request-identity.md`)
 
 ---
 
-## Architecture Overview
+## 1. Constraints that shaped the design
 
-### High-Level Architecture
+These are the reasons the system looks the way it does. Change one and re-read the
+whole document.
 
-```
-┌─────────────┐
-│   Client    │
-└──────┬──────┘
-       │ HTTP Request
-       ▼
-┌─────────────────────────────────────┐
-│         HTTP Server                 │
-│  (Graceful Shutdown, Timeouts)      │
-└──────┬──────────────────────────────┘
-       │
-       ▼
-┌─────────────────────────────────────┐
-│      Proxy Handler/Middleware       │
-│  (Request/Response Pipeline)        │
-└──────┬──────────────────────────────┘
-       │
-       ▼
-┌─────────────────────────────────────┐
-│       Proxy Service                 │
-│  (Core Orchestration Logic)         │
-└──┬───────────────────────┬──────────┘
-   │                       │
-   ▼                       ▼
-┌──────────────┐    ┌──────────────┐
-│ Cache Layer  │    │   Upstream   │
-│              │    │   Client     │
-│ ┌──────────┐ │    │              │
-│ │  Policy  │ │    └──────┬───────┘
-│ └────┬─────┘ │           │
-│      │       │           │ HTTP
-│      ▼       │           ▼
-│ ┌──────────┐ │    ┌──────────────┐
-│ │   Store  │ │    │   External   │
-│ │  (Redis) │ │    │   Service    │
-│ └──────────┘ │    └──────────────┘
-└──────────────┘
-       │
-       ▼
-┌──────────────┐
-│  Observability│
-│  (Logging,   │
-│   Metrics)   │
-└──────────────┘
-```
-
-### Request Flow
-
-1. **Incoming Request** → HTTP Server receives request
-2. **Validation** → Check if request is cacheable (method, headers)
-3. **Cache Check** → Generate cache key, check store
-4. **Cache Hit** → Return cached response with `X-Cache: HIT`
-5. **Cache Miss** → Forward to upstream with `X-Cache: MISS`
-6. **Upstream Response** → Evaluate cacheability
-7. **Store Response** → Save to cache if cacheable
-8. **Return Response** → Send to client with cache headers
+| Constraint | Consequence |
+|---|---|
+| Exactly one upstream, fixed at startup | No routing layer, no upstream registry, no load balancing |
+| Caching is `GET`-only with a flat TTL | No `max-age`/`ETag`/`Vary` machinery yet; one TTL for every entry |
+| Correctness beats hit rate | Anything credential-bearing or session-scoped is `BYPASS`, never stored |
+| Single process, no cluster coordination | No distributed locks, no request coalescing, no cross-instance cache coherence |
+| Redis is the production store | The binary refuses to start without it; there is no disk tier |
+| Standard library only for HTTP | `net/http` + `log/slog`, no framework, no router |
 
 ---
 
-## Design Principles
+## 2. Style: hexagonal, and where the seam actually is
 
-### 1. **Clean Architecture / Hexagonal Architecture**
-- Core business logic independent of frameworks
-- Dependencies point inward (dependency inversion)
-- Infrastructure at the edges
+Ports-and-adapters on the standard `cmd/` + `internal/` layout. The domain
+(`internal/proxy`) depends only on interfaces; concrete adapters are injected at the
+single composition root.
 
-### 2. **Interface-Driven Design**
-- All major components defined as interfaces
-- Easy to mock for testing
-- Enables different implementations (Redis, in-memory, file-based)
+```
+                    cmd/proxy/main.go          ← composition root
+                            │
+        ┌───────────────────┼───────────────────┐
+        ▼                   ▼                   ▼
+   internal/store      internal/cache     internal/upstream
+     (PORT)              (PORT)              (PORT)
+        │                   │                   │
+   ┌────┴────┐          ┌───┴───┐            HTTPClient
+   ▼         ▼          ▼       ▼
+ redis     memory   SimplePolicy SimpleKeyGenerator
+(prod)    (tests)
+```
 
-### 3. **Single Responsibility Principle**
-- Each package has one clear responsibility
-- Small, focused functions and types
-- Easy to understand and maintain
+`internal/proxy` never imports `go-redis`, never opens a socket, and never builds a
+cache key itself. That is the property worth protecting — everything else in this
+document is negotiable.
 
-### 4. **Configuration Over Code**
-- All behaviors configurable via flags/env vars
-- No hardcoded values
-- Easy to deploy in different environments
+**Dependency rule, as enforced today:**
 
-### 5. **Fail Fast**
-- Validate configuration at startup
-- Panic on unrecoverable errors (startup only)
-- Return errors for runtime failures
+| Package | May import | Must not import |
+|---|---|---|
+| `internal/proxy` | `store`, `cache`, `upstream`, `model`, stdlib | `go-redis`, `config` |
+| `internal/store` | `model` | `cache`, `proxy`, `config` |
+| `internal/store/redis` | `store`, `model`, `go-redis` | `proxy`, `config` |
+| `internal/cache` | stdlib | `store`, `upstream`, `proxy` |
+| `internal/upstream` | stdlib | `store`, `cache`, `proxy` |
+| `internal/config` | stdlib, `godotenv` | any adapter |
+| `cmd/proxy` | everything | — |
 
-### 6. **Observability First**
-- Structured logging (slog)
-- Request tracing with request IDs
-- Clear error messages with context
+**One deliberate deviation:** interfaces live in the port package (`store.Store`,
+`cache.Policy`, `upstream.Client`), not in the consumer (`internal/proxy`). Putting
+them next to the consumer would be marginally more idiomatic Go; keeping them next to
+their implementations keeps the package boundaries self-describing, and with a single
+consumer there is nothing to decouple from yet. Revisit when a second consumer appears.
 
 ---
 
-## Folder Structure
+## 3. Packages
 
-```
-caching-proxy/
-│
-├── cmd/
-│   └── proxy/                      # Application entry points
-│       └── main.go                 # Main function, wiring
-│
-├── internal/                       # Private application code
-│   │
-│   ├── config/                     # Configuration management
-│   │   ├── config.go               # Config struct and loading
-│   │   ├── config_test.go          # Config tests
-│   │   └── flags.go                # CLI flag parsing
-│   │
-│   ├── model/                      # Domain models and contracts
-│   │   ├── request.go              # Request models
-│   │   ├── response.go             # Response models (CachedResponse)
-│   │   └── cache.go                # Cache-related types (CacheStatus)
-│   │
-│   ├── server/                     # HTTP server setup
-│   │   ├── server.go               # Server initialization and lifecycle
-│   │   ├── middleware.go           # Request ID, logging, recovery
-│   │   └── handlers.go             # Route handlers (healthz, etc.)
-│   │
-│   ├── proxy/                      # Core proxy orchestration
-│   │   ├── service.go              # Main proxy service
-│   │   ├── service_test.go         # Service tests
-│   │   └── handler.go              # HTTP handler wrapper
-│   │
-│   ├── cache/                      # Cache logic
-│   │   ├── key.go                  # Cache key generation
-│   │   ├── key_test.go             # Key generation tests
-│   │   ├── policy.go               # Cacheability decisions
-│   │   └── policy_test.go          # Policy tests
-│   │
-│   ├── store/                      # Storage implementations
-│   │   ├── store.go                # Store interface definition
-│   │   ├── redis/
-│   │   │   ├── store.go            # Redis implementation
-│   │   │   └── store_test.go       # Redis store tests
-│   │   └── memory/                 # Optional: in-memory for testing
-│   │       ├── store.go            # In-memory implementation
-│   │       └── store_test.go       # Memory store tests
-│   │
-│   ├── upstream/                   # Upstream HTTP client
-│   │   ├── client.go               # HTTP client implementation
-│   │   ├── client_test.go          # Client tests
-│   │   └── headers.go              # Header manipulation utilities
-│   │
-│   └── observability/              # Logging and monitoring
-│       ├── logger.go               # Logger setup and utilities
-│       ├── metrics.go              # Metrics (future)
-│       └── context.go              # Context utilities (request ID)
-│
-├── pkg/                            # Public, reusable packages (if needed)
-│   └── httputil/                   # HTTP utilities
-│       └── helpers.go              # Common HTTP helpers
-│
-├── test/                           # Integration and E2E tests
-│   ├── integration/
-│   │   ├── proxy_test.go           # Full proxy flow tests
-│   │   └── redis_test.go           # Redis integration tests
-│   └── fixtures/                   # Test data and fixtures
-│       └── responses.go            # Sample responses
-│
-├── scripts/                        # Development and deployment scripts
-│   ├── run-redis.sh                # Start Redis for development
-│   ├── test.sh                     # Run all tests
-│   └── build.sh                    # Build binary
-│
-├── docs/                           # Additional documentation
-│   ├── api.md                      # API documentation
-│   ├── deployment.md               # Deployment guide
-│   └── performance.md              # Performance tuning
-│
-├── .air.toml                       # Air live reload config
-├── .env.example                    # Example environment variables
-├── .gitignore
-├── ARCHITECTURE.md                 # This file
-├── go.mod
-├── go.sum
-├── LICENSE
-├── Makefile                        # Build automation
-└── README.md                       # User-facing documentation
-```
-
-### Package Responsibilities
-
-| Package | Responsibility | Dependencies |
-|---------|---------------|--------------|
-| `cmd/proxy` | Application bootstrap, dependency injection | All internal packages |
-| `internal/config` | Configuration loading, validation, CLI flags | stdlib only |
-| `internal/model` | Domain types, no logic | stdlib only |
-| `internal/server` | HTTP server lifecycle, middleware | `model`, `observability` |
-| `internal/proxy` | Core business logic, orchestration | `cache`, `store`, `upstream`, `model` |
-| `internal/cache` | Cache key generation, policy decisions | `model` |
-| `internal/store` | Storage interface and implementations | `model` |
-| `internal/upstream` | HTTP client for forwarding requests | `model` |
-| `internal/observability` | Logging, metrics, tracing | stdlib, `slog` |
+| Package | Role | Owns |
+|---|---|---|
+| `cmd/proxy` | Composition root | Wiring, startup ordering, signal handling, process lifetime |
+| `internal/config` | Input | Env + flag parsing, `.env` loading, validation, defaults |
+| `internal/proxy` | Domain | The cache decision: policy → key → lookup → forward → store → respond |
+| `internal/cache` | Policy port | Cacheability rules, key derivation, the buffering cap |
+| `internal/store` | Storage port | The `Store` interface and `ErrNotFound` |
+| `internal/store/redis` | Adapter | Redis connection and JSON serialization |
+| `internal/store/memory` | Adapter | Test store: map + RWMutex + expiry, no eviction |
+| `internal/upstream` | Upstream port | Outbound request construction, hop-by-hop header hygiene, connection pooling |
+| `internal/server` | Transport | `http.Server` lifecycle, middleware chain, `/healthz` |
+| `internal/observability` | Cross-cutting | `slog` logger, request IDs, startup banner |
+| `internal/model` | Shared types | `CachedResponse`, `CacheStatus` |
+| `test/integration` | Verification | End-to-end MISS→HIT through real HTTP |
 
 ---
 
-## Component Architecture
-
-### 1. Core Interfaces
+## 4. Ports
 
 ```go
-// internal/model/cache.go
-package model
-
-import (
-    "context"
-    "time"
-)
-
-// CachedResponse represents a stored HTTP response
-type CachedResponse struct {
-    StatusCode int
-    Headers    map[string][]string
-    Body       []byte
-    CachedAt   time.Time
-}
-
-// CacheStatus indicates cache hit/miss
-type CacheStatus string
-
-const (
-    CacheHit  CacheStatus = "HIT"
-    CacheMiss CacheStatus = "MISS"
-)
-
-// internal/store/store.go
-package store
-
-import (
-    "context"
-    "time"
-    "github.com/craftbytimi/caching-proxy/internal/model"
-)
-
-// Store defines the cache storage interface
 type Store interface {
-    // Get retrieves a cached response by key
-    Get(ctx context.Context, key string) (*model.CachedResponse, error)
-
-    // Set stores a response with TTL
-    Set(ctx context.Context, key string, response *model.CachedResponse, ttl time.Duration) error
-
-    // Delete removes a cached response
-    Delete(ctx context.Context, key string) error
-
-    // Clear removes all cached responses
-    Clear(ctx context.Context) error
-
-    // Ping checks if the store is accessible
-    Ping(ctx context.Context) error
-
-    // Close cleans up store resources
+    Get(ctx, key) (*model.CachedResponse, error)   // store.ErrNotFound when absent
+    Set(ctx, key, *model.CachedResponse, ttl) error
+    Delete(ctx, key) error
+    Clear(ctx) error
+    Ping(ctx) error
     Close() error
 }
 
-// internal/upstream/client.go
-package upstream
-
-import (
-    "context"
-    "net/http"
-)
-
-// Client defines the upstream HTTP client interface
-type Client interface {
-    // Forward sends a request to the upstream and returns the response
-    Forward(ctx context.Context, req *http.Request) (*http.Response, error)
-
-    // Close cleans up client resources
-    Close() error
-}
-
-// internal/cache/policy.go
-package cache
-
-import (
-    "net/http"
-)
-
-// Policy makes cacheability decisions
 type Policy interface {
-    // ShouldCache determines if a request should check the cache
     ShouldCache(req *http.Request) bool
-
-    // ShouldStore determines if a response should be stored
     ShouldStore(req *http.Request, resp *http.Response) bool
+    MaxBodySize() int64                            // hard buffering cap, bytes
+}
+
+type KeyGenerator interface {
+    Generate(method, urlStr string, headers map[string][]string) string
+}
+
+type Client interface {
+    Forward(ctx, *http.Request) (*http.Response, error)
+    Close() error
 }
 ```
 
-### 2. Proxy Service
+`Policy.MaxBodySize()` exists so the buffering cap stays a policy concern instead of
+leaking config into the service — the service asks the policy, it does not know about
+`config`.
 
-```go
-// internal/proxy/service.go
-package proxy
+`KeyGenerator.Generate` accepts `headers` and ignores them. That parameter is the
+reserved seam for `Vary`; until it is used, the cache key has **no header input**.
 
-import (
-    "context"
-    "net/http"
-    "github.com/craftbytimi/caching-proxy/internal/cache"
-    "github.com/craftbytimi/caching-proxy/internal/model"
-    "github.com/craftbytimi/caching-proxy/internal/store"
-    "github.com/craftbytimi/caching-proxy/internal/upstream"
-)
+---
 
-type Service struct {
-    store    store.Store
-    upstream upstream.Client
-    policy   cache.Policy
-    keyGen   cache.KeyGenerator
-    ttl      time.Duration
-}
+## 5. Request flows
 
-func NewService(
-    store store.Store,
-    upstream upstream.Client,
-    policy cache.Policy,
-    keyGen cache.KeyGenerator,
-    ttl time.Duration,
-) *Service {
-    return &Service{
-        store:    store,
-        upstream: upstream,
-        policy:   policy,
-        keyGen:   keyGen,
-        ttl:      ttl,
-    }
-}
+**Cacheable `GET`, cold:**
 
-func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-    // Implementation in development phases
-}
+```
+middleware: Recovery → RequestID → Logging
+  → mux: /healthz? no
+  → proxy.Service.ServeHTTP
+      policy.ShouldCache        GET + no Authorization + no session/auth/token cookie
+      keyGen.Generate           sha256(method + normalized URL + sorted query)
+      store.Get                 ──► HIT: headers, X-Cache: HIT, cached body
+                                └─► miss
+      upstream.Forward          client request cloned, hop-by-hop stripped, path joined
+      policy.ShouldStore        status 200 + size ≤ cap + no Set-Cookie + no no-store
+      io.ReadAll(LimitReader)   ≤ MaxBodySize+1 bytes; oversized streams the remainder
+      store.Set                 JSON under key, flat TTL
+      writeResponse             upstream headers, then X-Cache stamped last
 ```
 
----
+**Not cacheable** (`POST`, `Authorization`, session-ish cookie): forward with
+`X-Cache: BYPASS`. The response is never read into memory and never stored.
 
-## Development Plan
-
-### Phase 1: ✅ Bootstrap (COMPLETED)
-**Status**: Done
-- [x] Initialize Go module
-- [x] Basic server with `/healthz`
-- [x] Redis client connection
-- [x] Basic config loading
-
-### Phase 2: Core Interfaces & Models (Week 1)
-**Goal**: Define all contracts before implementation
-
-**Tasks**:
-1. Create `internal/model/` package
-   - [ ] `response.go` - CachedResponse struct
-   - [ ] `cache.go` - CacheStatus enum
-   - [ ] `request.go` - Any request helpers
-
-2. Create `internal/store/store.go`
-   - [ ] Define Store interface
-   - [ ] Add error types (ErrNotFound, ErrStoreFull)
-
-3. Create `internal/upstream/client.go`
-   - [ ] Define Client interface
-   - [ ] Define request/response contracts
-
-4. Create `internal/cache/` interfaces
-   - [ ] KeyGenerator interface in `key.go`
-   - [ ] Policy interface in `policy.go`
-
-5. Create `internal/proxy/service.go`
-   - [ ] Define Service struct
-   - [ ] Constructor function
-   - [ ] Stub ServeHTTP method
-
-**Deliverable**: All interfaces defined, compiles, no implementation yet
+**Already too large** (`Content-Length` > cap): `ShouldStore` rejects before the body
+is touched, so the response streams straight through.
 
 ---
 
-### Phase 3: Configuration & CLI (Week 1-2)
-**Goal**: Robust configuration with validation
+## 6. Invariants
 
-**Tasks**:
-1. Enhance `internal/config/config.go`
-   - [ ] Add Upstream, TTL, Port fields
-   - [ ] Add Validate() method
-   - [ ] Add String() method for logging
+Regress any of these and it is a bug, not a preference.
 
-2. Create `internal/config/flags.go`
-   - [ ] Parse CLI flags with `flag` package
-   - [ ] Support `--port`, `--upstream`, `--ttl`, `--redis`
-   - [ ] Merge flags with env vars (flags take precedence)
-   - [ ] Validate upstream URL format
-
-3. Update tests
-   - [ ] Test flag parsing
-   - [ ] Test validation errors
-   - [ ] Test defaults vs overrides
-
-4. Fix port discrepancy (8080 vs 8081)
-
-**Deliverable**: CLI with `./proxy --port 3000 --upstream http://example.com --ttl 60`
+1. **Only `main` constructs adapters.** Nothing below the composition root wires its
+   own dependencies.
+2. **Credential-bearing traffic is never stored.** `Authorization` header or a
+   cookie whose name contains `session`/`auth`/`token` ⇒ `BYPASS`.
+3. **Never store what the origin marked private.** `Set-Cookie` or
+   `Cache-Control: no-store` ⇒ not stored.
+4. **The cache key has no header input.** Consequence: `Vary` is not honored.
+5. **No response is buffered past `MaxBodySize+1` bytes.** Uncached and oversized
+   responses stream.
+6. **`X-Cache` is stamped after copying upstream headers**, so the origin cannot
+   shadow it.
+7. **Startup fails fast.** Invalid config or unreachable Redis ⇒ the process exits.
+   A proxy that cannot cache is not a proxy that should serve.
 
 ---
 
-### Phase 4: Pass-Through Proxy (Week 2)
-**Goal**: Forward requests without caching
+## 7. Failure and operability
 
-**Tasks**:
-1. Implement `internal/upstream/client.go`
-   - [ ] HTTPClient struct with http.Client
-   - [ ] Forward() method
-   - [ ] Copy request method, path, query, body
-   - [ ] Copy safe headers (skip hop-by-hop)
-   - [ ] Set timeouts
+| Failure | Behaviour | Blast radius |
+|---|---|---|
+| Config invalid (`upstream` missing/malformed) | `log.Fatal` at startup | None — process never listens |
+| Redis unreachable at boot | `log.Fatal` | None — process never listens |
+| Redis `Get` error at runtime | Logged, treated as a miss, request forwarded | Full upstream load; no cache benefit |
+| Redis `Set` error at runtime | Logged, response still served | No cache benefit, no user-visible error |
+| Upstream unreachable / timeout | `502 Bad Gateway` | That request only |
+| Upstream returns 4xx/5xx | Passed through verbatim, `X-Cache: MISS`, not stored | Origin's problem, surfaced honestly |
+| Panic in a handler | `Recovery` middleware → `500`, logged with `request_id` | That request only |
+| `/healthz` when Redis is down | `503` with the store error | Load balancer can drain the instance |
 
-2. Create `internal/upstream/headers.go`
-   - [ ] CleanRequestHeaders() - remove hop-by-hop
-   - [ ] CleanResponseHeaders() - remove hop-by-hop
-   - [ ] CopyHeaders() utility
+**What breaks first: Redis.** A runtime Redis outage degrades the process into a slow
+pass-through proxy — every request misses and hits the origin. That is the intended
+degradation (fail-open on cache reads), but it means Redis availability is directly
+upstream availability. There is no circuit breaker and no negative caching.
 
-3. Update `internal/proxy/handler.go`
-   - [ ] Create HTTP handler wrapper
-   - [ ] Call upstream.Forward()
-   - [ ] Copy response to client
-   - [ ] Add basic logging
+**Observability today:** structured JSON on stdout (`slog`), `X-Request-ID` on every
+response and echoed in logs, `X-Cache` as the cache verdict, request duration in ms.
+There are **no metrics** — `internal/observability/metrics.go` is a comment. Hit rate
+and upstream latency are not measurable in production yet; see ROADMAP.
 
-4. Wire in `cmd/proxy/main.go`
-   - [ ] Create upstream client
-   - [ ] Create proxy handler
-   - [ ] Mount on `/` route
-   - [ ] Remove stub "online" handler
-
-5. Test manually
-   - [ ] `curl -i http://localhost:3000/` forwards to upstream
-   - [ ] Headers copied correctly
-   - [ ] Body streamed correctly
-
-**Deliverable**: Working pass-through proxy (no caching yet)
+**Not covered by any limit:** incoming request bodies. `MAX_BODY_SIZE` applies to
+responses only; non-`GET` request bodies stream to the origin unbounded.
 
 ---
 
-### Phase 5: Redis Store Implementation (Week 2-3)
-**Goal**: Complete cache storage layer
+## 8. Where a new feature goes
 
-**Tasks**:
-1. Implement `internal/store/redis/store.go`
-   - [ ] RedisStore struct
-   - [ ] Get() - deserialize from Redis
-   - [ ] Set() - serialize with TTL
-   - [ ] Delete() - remove key
-   - [ ] Clear() - FLUSHDB (dev only)
-   - [ ] Ping() - check connection
-   - [ ] Close() - cleanup
-
-2. Serialization
-   - [ ] Use JSON for CachedResponse
-   - [ ] Consider msgpack/protobuf for performance later
-   - [ ] Handle large bodies (maybe compress)
-
-3. Error handling
-   - [ ] Wrap redis.Nil as ErrNotFound
-   - [ ] Log Redis errors clearly
-   - [ ] Add retry logic (optional)
-
-4. Tests
-   - [ ] Unit tests with miniredis
-   - [ ] Test TTL expiration
-   - [ ] Test Get/Set/Delete cycle
-   - [ ] Test connection errors
-
-**Deliverable**: Store interface fully implemented and tested
+| Feature | Home | Note |
+|---|---|---|
+| New storage backend | `internal/store/<x>` implementing `Store`, wired in `main` | Memory adapter shows the minimum surface |
+| `Cache-Control: max-age`, `ETag`, `304` | `cache.Policy` + `CachedResponse.CachedAt` | TTL is currently flat and config-supplied |
+| `Vary` support | `KeyGenerator.Generate`'s unused `headers` param | Changes every stored key — cache miss storm on deploy |
+| Origin credentials / service tokens | `upstream` adapter, from `config` | See ADR-0002; never sourced from the client request |
+| Metrics / `/metrics` | `internal/observability` + a `server` handler | Cache hit rate, upstream latency, store latency |
+| Admin API (`/admin/cache/*`) | `server` handlers over `Store.Clear`/`Ping` | `Clear` already exists on the port |
+| Request coalescing | Between `store.Get` and `upstream.Forward` in `proxy.Service` | Needs a keyed singleflight; single process only |
 
 ---
 
-### Phase 6: Cache Key & Policy (Week 3)
-**Goal**: Centralize cache decisions
-
-**Tasks**:
-1. Implement `internal/cache/key.go`
-   - [ ] KeyGenerator struct
-   - [ ] Generate() - method + normalized URL + sorted query
-   - [ ] Normalize URL (lowercase host, remove default ports)
-   - [ ] Option to include headers (Vary support)
-
-2. Implement `internal/cache/policy.go`
-   - [ ] SimplePolicy struct
-   - [ ] ShouldCache() - only GET, no Authorization header
-   - [ ] ShouldStore() - only 200 OK, Content-Length < max
-   - [ ] Make rules configurable
-
-3. Tests
-   - [ ] Test key generation consistency
-   - [ ] Test query string ordering
-   - [ ] Test policy for different methods
-   - [ ] Test policy for different status codes
-   - [ ] Test policy with sensitive headers
-
-**Deliverable**: Cache logic isolated and testable
-
----
-
-### Phase 7: Integrate Caching (Week 3-4)
-**Goal**: Complete proxy service with caching
-
-**Tasks**:
-1. Implement `internal/proxy/service.go`
-   - [ ] ServeHTTP() full implementation:
-     - [ ] Check if request cacheable
-     - [ ] Generate cache key
-     - [ ] Attempt cache read
-     - [ ] On hit: write cached response + X-Cache: HIT
-     - [ ] On miss: call upstream
-     - [ ] Check if response cacheable
-     - [ ] Store response if cacheable
-     - [ ] Write response + X-Cache: MISS
-
-2. Add response writer wrapper
-   - [ ] Capture status code and body for storage
-   - [ ] Stream to client while capturing
-
-3. Update `cmd/proxy/main.go`
-   - [ ] Wire cache store
-   - [ ] Wire policy
-   - [ ] Wire key generator
-   - [ ] Pass to proxy service
-
-4. Manual testing
-   - [ ] First request: X-Cache: MISS
-   - [ ] Second request: X-Cache: HIT
-   - [ ] Wait for TTL expiry: X-Cache: MISS again
-   - [ ] POST request: bypass cache
-
-**Deliverable**: Full caching proxy working end-to-end
-
----
-
-### Phase 8: Production Hardening (Week 4)
-**Goal**: Make it production-ready
-
-**Tasks**:
-1. Timeouts
-   - [ ] Server read timeout (15s)
-   - [ ] Server write timeout (30s)
-   - [ ] Upstream client timeout (10s)
-   - [ ] Make configurable
-
-2. Limits
-   - [ ] Max request body size
-   - [ ] Max cached response size (e.g., 10MB)
-   - [ ] Connection limits
-
-3. Graceful shutdown
-   - [ ] Listen for SIGTERM/SIGINT
-   - [ ] Stop accepting new requests
-   - [ ] Drain in-flight requests (30s grace)
-   - [ ] Close Redis connection
-   - [ ] Close upstream client
-
-4. Error handling
-   - [ ] Handle upstream timeouts gracefully
-   - [ ] Handle Redis connection loss
-   - [ ] Don't cache on upstream errors
-   - [ ] Return 502 on upstream failure
-
-**Deliverable**: Reliable, resilient proxy
-
----
-
-### Phase 9: Observability (Week 4-5)
-**Goal**: Make debugging easy
-
-**Tasks**:
-1. Implement `internal/observability/logger.go`
-   - [ ] Setup slog with JSON output
-   - [ ] Add request ID middleware
-   - [ ] Add structured logging helpers
-
-2. Add logging throughout
-   - [ ] Startup config logging
-   - [ ] Request start/end with duration
-   - [ ] Cache hit/miss with key
-   - [ ] Upstream call with URL and duration
-   - [ ] Store operations
-   - [ ] Error logging with context
-
-3. Request tracing
-   - [ ] Generate request ID (UUID)
-   - [ ] Propagate in context
-   - [ ] Include in all logs
-   - [ ] Return in X-Request-ID header
-
-4. Optional: Metrics
-   - [ ] Cache hit rate
-   - [ ] Request latency
-   - [ ] Upstream latency
-   - [ ] Cache size
-   - [ ] Expose on `/metrics` (Prometheus format)
-
-**Deliverable**: Clear visibility into proxy behavior
-
----
-
-### Phase 10: Testing (Week 5)
-**Goal**: Comprehensive test coverage
-
-**Tasks**:
-1. Unit tests (target 80%+ coverage)
-   - [ ] All cache package functions
-   - [ ] Policy decisions
-   - [ ] Key generation
-   - [ ] Store implementations
-   - [ ] Upstream client
-
-2. Integration tests (`test/integration/`)
-   - [ ] Full proxy flow with test server
-   - [ ] Cache miss -> hit scenario
-   - [ ] TTL expiration
-   - [ ] Non-cacheable requests
-   - [ ] Upstream errors
-   - [ ] Concurrent requests
-
-3. Test utilities
-   - [ ] Mock store implementation
-   - [ ] Test upstream server
-   - [ ] Helper functions
-
-4. Test documentation
-   - [ ] How to run tests
-   - [ ] How to run with Redis
-   - [ ] Coverage reporting
-
-**Deliverable**: `go test ./... -race -cover` passes with good coverage
-
----
-
-### Phase 11: Documentation (Week 5-6)
-**Goal**: Make it easy to use
-
-**Tasks**:
-1. Update `README.md`
-   - [ ] Quick start guide
-   - [ ] Installation instructions
-   - [ ] Configuration reference
-   - [ ] Usage examples
-   - [ ] Performance notes
-   - [ ] Contributing guidelines
-
-2. Create `docs/api.md`
-   - [ ] Endpoint documentation
-   - [ ] Header behavior
-   - [ ] Cache behavior
-   - [ ] Error responses
-
-3. Create `docs/deployment.md`
-   - [ ] Docker setup
-   - [ ] Systemd service file
-   - [ ] Redis setup and tuning
-   - [ ] Monitoring recommendations
-
-4. Code documentation
-   - [ ] Add package-level godoc
-   - [ ] Document all public interfaces
-   - [ ] Add examples where helpful
-
-**Deliverable**: Well-documented project ready for users
-
----
-
-### Phase 12: Optional Enhancements (Post-MVP)
-
-1. **Advanced Caching**
-   - [ ] Respect Cache-Control headers
-   - [ ] ETag and If-None-Match support
-   - [ ] Vary header support
-   - [ ] Stale-while-revalidate
-
-2. **Performance**
-   - [ ] Request coalescing (singleflight)
-   - [ ] Response streaming (don't buffer large bodies)
-   - [ ] Compression (gzip, brotli)
-   - [ ] HTTP/2 support
-
-3. **Operations**
-   - [ ] Admin API (`/admin/cache/clear`, `/admin/stats`)
-   - [ ] Cache warming
-   - [ ] Cache invalidation by pattern
-   - [ ] Health check with Redis status
-
-4. **Alternative Stores**
-   - [ ] In-memory store with LRU eviction
-   - [ ] Disk-based store
-   - [ ] Multi-tier cache (memory + Redis)
-
-5. **Security**
-   - [ ] Rate limiting
-   - [ ] Authentication for admin endpoints
-   - [ ] TLS support
-   - [ ] Request validation
-
----
-
-## Testing Strategy
-
-### Unit Tests
-- Test each package in isolation
-- Mock external dependencies
-- Focus on edge cases and error paths
-- Use table-driven tests where applicable
-
-### Integration Tests
-- Use real Redis (or miniredis)
-- Use httptest for upstream
-- Test full request/response cycles
-- Test concurrent access
-
-### Performance Tests
-- Benchmark cache key generation
-- Benchmark serialization
-- Load test with wrk or hey
-- Profile with pprof
-
-### Test Coverage Goals
-- Aim for 80%+ coverage
-- 100% coverage for critical paths (cache logic, policy)
-- Document untested code with reason
-
----
-
-## Performance Considerations
-
-### 1. Response Buffering
-**Problem**: Buffering entire response in memory before sending to client
-**Solution**:
-- Stream small responses (<1MB)
-- For cacheable responses, buffer to storage and stream to client simultaneously
-- Use io.TeeReader for dual writing
-
-### 2. Serialization
-**Problem**: JSON serialization overhead
-**Solutions**:
-- Consider msgpack or protobuf for binary efficiency
-- Compress large responses with gzip before storing
-- Store headers separately if frequently accessed
-
-### 3. Cache Key Generation
-**Problem**: Expensive string operations
-**Solutions**:
-- Use string builder, not concatenation
-- Cache normalized URLs
-- Use fast hash functions (xxhash)
-
-### 4. Connection Pooling
-**Problem**: Creating connections on each request
-**Solutions**:
-- Use http.Client with configured Transport
-- Redis client has built-in pooling (configure MaxIdleConns)
-- Set appropriate timeouts
-
-### 5. Request Coalescing
-**Problem**: Multiple concurrent requests to same uncached URL
-**Solutions**:
-- Use golang.org/x/sync/singleflight
-- First request fetches, others wait
-- Dramatically reduces upstream load
-
-### 6. Memory Management
-**Problem**: Cache growing unbounded
-**Solutions**:
-- Rely on Redis memory management and TTL
-- Set maxmemory and eviction policy in Redis
-- Consider max body size limits
-- Monitor memory usage
-
----
-
-## Error Handling Strategy
-
-### Startup Errors (Fail Fast)
-- Invalid configuration → log error, exit 1
-- Cannot connect to Redis → log error, exit 1
-- Invalid upstream URL → log error, exit 1
-
-### Runtime Errors (Graceful Degradation)
-- Redis unavailable → bypass cache, log warning, serve from upstream
-- Upstream timeout → return 504 Gateway Timeout
-- Upstream error → return 502 Bad Gateway
-- Serialization error → skip caching, log error, serve response
-
-### Logging Levels
-- **FATAL**: Startup failures (exit process)
-- **ERROR**: Runtime errors that affect single requests
-- **WARN**: Degraded operation (Redis down, using fallback)
-- **INFO**: Normal operation (cache hits, misses)
-- **DEBUG**: Detailed flow (for development)
-
----
-
-## Configuration Reference
-
-### CLI Flags
-```bash
---port         HTTP server port (default: 8080)
---upstream     Target upstream URL (required)
---ttl          Cache TTL in seconds (default: 60)
---redis        Redis address (default: localhost:6379)
---redis-db     Redis database number (default: 0)
---redis-pass   Redis password (default: none)
---max-body     Max cacheable body size in MB (default: 10)
---timeout      Upstream timeout in seconds (default: 10)
---log-level    Logging level: debug|info|warn|error (default: info)
-```
-
-### Environment Variables
-All CLI flags can be set via environment variables:
-```
-PORT
-UPSTREAM_URL
-CACHE_TTL
-REDIS_ADDR
-REDIS_DB
-REDIS_PASSWORD
-MAX_BODY_SIZE
-UPSTREAM_TIMEOUT
-LOG_LEVEL
-```
-
----
-
-## Deployment Checklist
-
-### Development
-- [x] Redis running locally
-- [ ] Environment variables set
-- [ ] Air for live reload
-- [ ] Debug logging enabled
-
-### Staging
-- [ ] Redis with persistence enabled
-- [ ] Appropriate TTL values
-- [ ] Monitoring setup
-- [ ] Log aggregation
-- [ ] Health checks configured
-
-### Production
-- [ ] Redis cluster or sentinel
-- [ ] Redis backups configured
-- [ ] TLS for Redis connection
-- [ ] Rate limiting configured
-- [ ] Monitoring and alerting
-- [ ] Log rotation
-- [ ] Graceful shutdown tested
-- [ ] Load testing completed
-- [ ] Runbook documented
-
----
-
-## Next Steps
-
-1. **Get started quickly**: Follow [QUICKSTART.md](QUICKSTART.md)
-2. **Check progress**: See [PROJECT_STATUS.md](PROJECT_STATUS.md) for current phase status
-3. **Review scaffold**: See [SCAFFOLD_SUMMARY.md](SCAFFOLD_SUMMARY.md) for complete file overview
-4. **Set up project board** with GitHub Projects or similar
-5. **Create milestone branches** for each phase
-6. **Continue Phase 3** - Configuration and CLI implementation
-7. **Set up CI/CD** - GitHub Actions for tests and builds
-8. **Weekly reviews** - Track progress, adjust plan
-
----
-
-## Questions to Resolve
-
-1. Should we support multiple upstreams (load balancing)?
-2. Do we need SSL/TLS termination?
-3. Should cache be shared across multiple proxy instances?
-4. What's the expected load (RPS, concurrent connections)?
-5. Do we need request/response body transformation?
-6. Should we support WebSocket pass-through?
-7. Do we need request logging to file/external service?
-
----
-
-## References
-
-- [Go HTTP Best Practices](https://golang.org/doc/effective_go)
-- [Redis Go Client Docs](https://redis.uptrace.dev/)
-- [Caching Best Practices](https://developer.mozilla.org/en-US/docs/Web/HTTP/Caching)
-- [HTTP Proxy Design](https://www.rfc-editor.org/rfc/rfc9110.html)
-
----
-
-## Related Documentation
-
-- **[README.md](README.md)** - Main documentation hub with quick overview
-- **[PROJECT_STATUS.md](PROJECT_STATUS.md)** - Current phase completion status
-- **[QUICKSTART.md](QUICKSTART.md)** - Getting started in 5 minutes
-- **[SCAFFOLD_SUMMARY.md](SCAFFOLD_SUMMARY.md)** - Complete scaffold overview
-- **[docs/api.md](docs/api.md)** - API endpoint documentation
-- **[docs/deployment.md](docs/deployment.md)** - Deployment guide
-- **[docs/performance.md](docs/performance.md)** - Performance optimization
-
----
-
-**Last Updated**: 2026-03-26
-**Version**: 1.0
-**Author**: Eyiowuawi Timileyin
+## 9. Deliberate non-goals
+
+Stated so they stop resurfacing as gaps: multiple upstreams, TLS termination,
+WebSocket passthrough, request/response body transformation, cross-instance cache
+coherence, and Bot-challenge solving. The first four are a different product; the
+last is hostile to the origin operator and is not implemented by design.
+
+A consequence worth naming: **this proxy cannot sit in front of an origin that
+requires a bot challenge.** A challenge is origin-bound — the interstitial's
+verification script cannot complete under a different hostname, and the clearance
+cookie never exists for the proxy's origin. The proxy is an origin client, not a
+browser. Point it at a challenge-free origin, or authenticate to the origin at the
+`upstream` boundary (ADR-0002).

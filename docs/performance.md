@@ -30,15 +30,23 @@ ab -n 10000 -c 100 http://localhost:8080/api/test
 
 ### Expected Performance
 
-On modern hardware (4 CPU, 8GB RAM):
+**No benchmark has been run against this proxy, so this document contains no
+throughput numbers.** Figures for "a Go reverse proxy on modern hardware" would be
+invented, and an invented baseline is worse than no baseline — it quietly becomes the
+target and makes a real measurement look like a regression.
 
-| Scenario | Throughput | Latency (p50) | Latency (p99) |
-|----------|------------|---------------|---------------|
-| Cache Hit | 50,000 req/s | 0.5ms | 2ms |
-| Cache Miss | 5,000 req/s | 10ms | 50ms |
-| Bypass | 5,000 req/s | 10ms | 50ms |
+Measure first, with the two runs that separate the two costs:
 
-*Note: Miss/Bypass performance depends heavily on upstream latency*
+```bash
+make redis && make run                                    # shell 1
+wrk -t10 -c10 -d30s http://localhost:8080/api/test        # cold: X-Cache: MISS
+wrk -t10 -c10 -d30s http://localhost:8080/api/test        # warm: X-Cache: HIT
+```
+
+The gap between those two runs is the only architecturally interesting number: how
+much of total latency is Redis round-trip plus JSON serialization versus upstream
+round-trip. Record results here with hardware, Go version, and payload size, or leave
+this section empty.
 
 ---
 
@@ -46,17 +54,24 @@ On modern hardware (4 CPU, 8GB RAM):
 
 ### 1. Response Buffering
 
-**Problem**: Buffering entire response in memory before sending
+**Current behaviour.** A response is buffered only when it is cacheable *and* within
+`MAX_BODY_SIZE`: then it is read fully (`io.ReadAll(io.LimitReader(resp.Body, cap+1))`)
+so it can be serialized to Redis and also written to the client. Everything else
+streams — non-cacheable requests, responses `ShouldStore` rejects before the body is
+touched, and responses that exceed the cap mid-read.
 
-**Current Implementation**:
-```go
-// Buffers entire response
-body, err := io.ReadAll(resp.Body)
-```
+**Cost.** At most `MAX_BODY_SIZE + 1` bytes per concurrent cacheable miss. At the
+10 MB default, 100 simultaneous cold misses is ~1 GB of transient allocation — the
+reason the cap is a policy method (`Policy.MaxBodySize`) and not a constant buried in
+the service.
 
-**Optimization** (Future):
+**Remaining inefficiency.** The client waits for the whole body before receiving the
+first byte, because the body must exist in full before it is serialized. Streaming
+while teeing into the cache writer would remove that wait, at the cost of a partial
+read on client disconnect:
+
 ```go
-// Stream response while capturing for cache
+// Not implemented — needs a bounded capture to stay within the same memory ceiling
 tee := io.TeeReader(resp.Body, cacheWriter)
 io.Copy(w, tee)
 ```

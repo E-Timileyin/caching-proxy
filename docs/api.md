@@ -24,7 +24,7 @@ Content-Type: application/json
 
 **Cache Headers:**
 - `X-Cache: HIT` - Response served from cache
-- `X-Cache: MISS` - Response fetched from upstream and cached
+- `X-Cache: MISS` - Fetched from upstream (stored only if the response is cacheable)
 - `X-Cache: BYPASS` - Request bypassed cache (non-cacheable)
 - `X-Request-ID` - Unique request identifier for tracing
 
